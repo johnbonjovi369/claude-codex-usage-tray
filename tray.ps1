@@ -9,6 +9,11 @@ public static class NativeIcon {
 }
 "@
 
+# Nur eine Instanz: ein zweiter Start (z. B. install.ps1 erneut ausgefuehrt) ergaebe sonst ein zweites Icon.
+$isFirstInstance = $false
+$instanceMutex = New-Object System.Threading.Mutex($true, "Local\ClaudeCodexUsageTray", [ref]$isFirstInstance)
+if (-not $isFirstInstance) { exit }
+
 $claudeJsonPath = Join-Path $env:USERPROFILE ".claude.json"
 $codexAuthPath  = Join-Path $env:USERPROFILE ".codex\auth.json"
 
@@ -19,15 +24,31 @@ $script:currentPopup = $null
 
 # ---------- data sources ----------
 
+function ConvertFrom-JsonText([string]$text) {
+    # .claude.json enthaelt Projektpfade als Schluessel. Taucht derselbe Pfad als "C:/x" und "c:/x" auf,
+    # verweigert ConvertFrom-Json ohne -AsHashtable die ganze Datei.
+    if ($PSVersionTable.PSVersion.Major -ge 6) { return $text | ConvertFrom-Json -AsHashtable }
+    Add-Type -AssemblyName System.Web.Extensions
+    $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    $serializer.MaxJsonLength = [int]::MaxValue
+    return $serializer.DeserializeObject($text)
+}
+
+function Get-FlooredPct($value) {
+    # Nicht jeder Tarif hat beide Fenster. "Kein Wert" darf nicht als 0 % erscheinen.
+    if ($null -eq $value) { return $null }
+    return [math]::Floor([double]$value)
+}
+
 function Get-ClaudeUsage {
     if (-not (Test-Path $claudeJsonPath)) { return [PSCustomObject]@{ Status = "no-data" } }
     try {
-        $json = Get-Content $claudeJsonPath -Raw | ConvertFrom-Json
+        $json = ConvertFrom-JsonText (Get-Content $claudeJsonPath -Raw -Encoding UTF8)
         $u = $json.cachedUsageUtilization
         if (-not $u) { return [PSCustomObject]@{ Status = "no-data" } }
         [PSCustomObject]@{
             Status       = "ok"
-            FetchedAtMs  = $u.fetchedAtMs
+            FetchedAt    = if ($u.fetchedAtMs) { [DateTimeOffset]::FromUnixTimeMilliseconds([int64]$u.fetchedAtMs) } else { $null }
             SessionPct   = $u.utilization.five_hour.utilization
             SessionReset = $u.utilization.five_hour.resets_at
             WeeklyPct    = $u.utilization.seven_day.utilization
@@ -74,11 +95,11 @@ function Get-CodexUsage {
 
         [PSCustomObject]@{
             Status       = "ok"
-            SessionPct   = [math]::Floor([double]$response.rate_limit.primary_window.used_percent)
+            SessionPct   = Get-FlooredPct $response.rate_limit.primary_window.used_percent
             SessionReset = $response.rate_limit.primary_window.reset_at
-            WeeklyPct    = [math]::Floor([double]$response.rate_limit.secondary_window.used_percent)
+            WeeklyPct    = Get-FlooredPct $response.rate_limit.secondary_window.used_percent
             WeeklyReset  = $response.rate_limit.secondary_window.reset_at
-            FetchedAt    = Get-Date
+            FetchedAt    = [DateTimeOffset]::Now
         }
     } catch {
         $statusCode = $null
@@ -96,9 +117,27 @@ function Get-PctColor([int]$pct) {
 
 $grayColor = [System.Drawing.Color]::FromArgb(120, 120, 120)
 
+function Get-MainPct($usage) {
+    # Das Icon zeigt die Woche; Tarife ohne Wochenfenster fallen auf die Session zurueck.
+    if ($usage.Status -ne "ok") { return $null }
+    if ($null -ne $usage.WeeklyPct) { return [int][math]::Round($usage.WeeklyPct) }
+    if ($null -ne $usage.SessionPct) { return [int][math]::Round($usage.SessionPct) }
+    return $null
+}
+
 function Get-StatusColor($usage) {
-    if ($usage.Status -eq "ok") { return Get-PctColor ([int][math]::Round($usage.WeeklyPct)) }
-    return $grayColor
+    $pct = Get-MainPct $usage
+    if ($null -eq $pct) { return $grayColor }
+    return Get-PctColor $pct
+}
+
+function Merge-Usage($previous, $current) {
+    # Ein kurzer Aussetzer (Netz weg, Datei wird gerade geschrieben) soll die letzten Werte nicht loeschen.
+    # Sie bleiben stehen, das Popup nennt aber ihr Alter und den Fehler.
+    if ($current.Status -ne "error" -or $previous.Status -ne "ok") { return $current }
+    $kept = $previous.PSObject.Copy()
+    $kept | Add-Member -NotePropertyName LastError -NotePropertyValue $current.Message -Force
+    return $kept
 }
 
 # ---------- combined tray icon (split circle: left = Claude, right = Codex) ----------
@@ -151,14 +190,16 @@ function Update-Icon {
     $script:lastIconHandle = $result.Handle
     if ($oldHandle -ne [IntPtr]::Zero) { [NativeIcon]::DestroyIcon($oldHandle) | Out-Null }
 
-    $claudeText = if ($script:claudeUsage.Status -eq "ok") { "$([int][math]::Round($script:claudeUsage.WeeklyPct))%" } else { "--" }
-    $codexText  = if ($script:codexUsage.Status -eq "ok") { "$([int][math]::Round($script:codexUsage.WeeklyPct))%" } else { "--" }
+    $claudePct = Get-MainPct $script:claudeUsage
+    $codexPct  = Get-MainPct $script:codexUsage
+    $claudeText = if ($null -ne $claudePct) { "$claudePct%" } else { "--" }
+    $codexText  = if ($null -ne $codexPct) { "$codexPct%" } else { "--" }
     $notifyIcon.Text = "Claude $claudeText . Codex $codexText (Woche)"
 }
 
 function Update-All {
-    $script:claudeUsage = Get-ClaudeUsage
-    $script:codexUsage = Get-CodexUsage
+    $script:claudeUsage = Merge-Usage $script:claudeUsage (Get-ClaudeUsage)
+    $script:codexUsage = Merge-Usage $script:codexUsage (Get-CodexUsage)
     Update-Icon
 }
 
@@ -179,21 +220,36 @@ function Add-TextRow($panel, [int]$y, [string]$text, [System.Drawing.Color]$colo
     $lbl = New-Object System.Windows.Forms.Label
     $lbl.Text = $text
     $lbl.Location = New-Object System.Drawing.Point(16, $y)
+    # Lange Fehlermeldungen umbrechen statt rechts abschneiden.
+    $lbl.MaximumSize = New-Object System.Drawing.Size(228, 0)
     $lbl.AutoSize = $true
     $lbl.ForeColor = $color
     $lbl.Font = New-Object System.Drawing.Font("Segoe UI", 9)
     $panel.Controls.Add($lbl)
-    return $y + 24
+    return $y + [Math]::Max(24, $lbl.PreferredHeight + 8)
 }
 
 function Get-CountdownText([DateTimeOffset]$resetTime) {
     $span = $resetTime - [DateTimeOffset]::Now
     if ($span.TotalSeconds -le 0) { return "faellig" }
     $totalMinutes = [int][math]::Ceiling($span.TotalMinutes)
-    $h = [int]($totalMinutes / 60)
+    # Floor, nicht [int]: der Cast rundet, aus 100 Minuten wuerden sonst "2h 40m".
+    $d = [int][math]::Floor($totalMinutes / 1440)
+    $h = [int][math]::Floor(($totalMinutes % 1440) / 60)
     $m = $totalMinutes % 60
+    if ($d -gt 0) { return "noch ${d}T ${h}h" }
     if ($h -gt 0) { return "noch ${h}h ${m}m" }
-    else { return "noch ${m}m" }
+    return "noch ${m}m"
+}
+
+function Get-AgeText($fetchedAt) {
+    # Claude Code aktualisiert seinen Cache nur, waehrend es laeuft. Alte Werte als alt kennzeichnen.
+    if ($null -eq $fetchedAt) { return "" }
+    $minutes = [math]::Floor(([DateTimeOffset]::Now - [DateTimeOffset]$fetchedAt).TotalMinutes)
+    if ($minutes -lt 15) { return "" }
+    if ($minutes -lt 60) { return "Stand: vor $minutes Min." }
+    if ($minutes -lt 1440) { return "Stand: vor $([math]::Floor($minutes / 60)) Std." }
+    return "Stand: vor $([math]::Floor($minutes / 1440)) Tg."
 }
 
 function Add-BarRow($panel, [int]$y, [string]$labelText, [int]$pct, [System.Drawing.Color]$color, [string]$countdownText) {
@@ -236,6 +292,23 @@ function Add-BarRow($panel, [int]$y, [string]$labelText, [int]$pct, [System.Draw
     return $trackY + 8 + 10
 }
 
+function Add-UsageRows($panel, [int]$y, $usage, $sessionReset, $weeklyReset) {
+    $windows = @(
+        @{ Label = "Session (5h)"; Pct = $usage.SessionPct; Reset = $sessionReset },
+        @{ Label = "Woche (7 Tage)"; Pct = $usage.WeeklyPct; Reset = $weeklyReset }
+    )
+    foreach ($window in $windows) {
+        if ($null -eq $window.Pct) { continue }
+        $pct = [int][math]::Round($window.Pct)
+        $countdown = if ($window.Reset) { Get-CountdownText ([DateTimeOffset]$window.Reset) } else { "" }
+        $y = Add-BarRow $panel $y $window.Label $pct (Get-PctColor $pct) $countdown
+    }
+    $age = Get-AgeText $usage.FetchedAt
+    if ($age) { $y = Add-TextRow $panel $y $age ([System.Drawing.Color]::DarkGray) }
+    if ($usage.LastError) { $y = Add-TextRow $panel $y "Nicht aktualisiert: $($usage.LastError)" ([System.Drawing.Color]::Orange) }
+    return $y
+}
+
 function New-UsagePopup {
     $popup = New-Object System.Windows.Forms.Form
     $popup.FormBorderStyle = 'None'
@@ -248,14 +321,11 @@ function New-UsagePopup {
     $y = 14
     $y = Add-HeaderRow $popup $y "Claude Code"
     $cu = $script:claudeUsage
-    if ($cu.Status -eq "ok") {
-        $sessionCountdown = if ($cu.SessionReset) { Get-CountdownText ([DateTimeOffset]$cu.SessionReset) } else { "" }
-        $weeklyCountdown  = if ($cu.WeeklyReset)  { Get-CountdownText ([DateTimeOffset]$cu.WeeklyReset) } else { "" }
-        $sp = [int][math]::Round($cu.SessionPct); $wp = [int][math]::Round($cu.WeeklyPct)
-        $y = Add-BarRow $popup $y "Session (5h)" $sp (Get-PctColor $sp) $sessionCountdown
-        $y = Add-BarRow $popup $y "Woche (7 Tage)" $wp (Get-PctColor $wp) $weeklyCountdown
-    } else {
-        $y = Add-TextRow $popup $y "Keine Daten gefunden" ([System.Drawing.Color]::LightGray)
+    switch ($cu.Status) {
+        "ok"      { $y = Add-UsageRows $popup $y $cu $cu.SessionReset $cu.WeeklyReset }
+        "error"   { $y = Add-TextRow $popup $y "Fehler: $($cu.Message)" ([System.Drawing.Color]::OrangeRed) }
+        "no-data" { $y = Add-TextRow $popup $y "Keine Daten gefunden" ([System.Drawing.Color]::LightGray) }
+        default   { $y = Add-TextRow $popup $y "Lade..." ([System.Drawing.Color]::LightGray) }
     }
 
     $y += 6
@@ -270,11 +340,9 @@ function New-UsagePopup {
     $xu = $script:codexUsage
     switch ($xu.Status) {
         "ok" {
-            $sessionCountdown = if ($xu.SessionReset) { Get-CountdownText ([DateTimeOffset]::FromUnixTimeSeconds([int64]$xu.SessionReset)) } else { "" }
-            $weeklyCountdown  = if ($xu.WeeklyReset)  { Get-CountdownText ([DateTimeOffset]::FromUnixTimeSeconds([int64]$xu.WeeklyReset)) } else { "" }
-            $sp = [int][math]::Round($xu.SessionPct); $wp = [int][math]::Round($xu.WeeklyPct)
-            $y = Add-BarRow $popup $y "Session (5h)" $sp (Get-PctColor $sp) $sessionCountdown
-            $y = Add-BarRow $popup $y "Woche (7 Tage)" $wp (Get-PctColor $wp) $weeklyCountdown
+            $sessionReset = if ($xu.SessionReset) { [DateTimeOffset]::FromUnixTimeSeconds([int64]$xu.SessionReset) } else { $null }
+            $weeklyReset  = if ($xu.WeeklyReset)  { [DateTimeOffset]::FromUnixTimeSeconds([int64]$xu.WeeklyReset) } else { $null }
+            $y = Add-UsageRows $popup $y $xu $sessionReset $weeklyReset
         }
         "no-auth" { $y = Add-TextRow $popup $y "Nicht angemeldet" ([System.Drawing.Color]::LightGray) }
         "expired" { $y = Add-TextRow $popup $y "Token abgelaufen - einmal 'codex' starten" ([System.Drawing.Color]::Orange) }
