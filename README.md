@@ -16,7 +16,7 @@ Pure PowerShell + WinForms. No install framework, no telemetry, no dependencies 
 
 ## How it gets the data
 
-**Claude Code** — reads `cachedUsageUtilization` from `~/.claude.json`. This is the same local cache Claude Code itself writes and keeps up to date while you use it. Purely local file read, no network call.
+**Claude Code** — reads `cachedUsageUtilization` from `~/.claude.json`. This is the same local cache Claude Code itself writes and keeps up to date while you use it. Purely local file read, no network call. Claude Code only refreshes that cache while it is running, so the popup shows how old the numbers are once they are more than 15 minutes old.
 
 **Codex CLI** — this is the part you should know about before running this: Codex (when logged in via a ChatGPT plan, not an API key) does not expose usage/rate-limit data through any documented CLI command or local cache. This script reads the OAuth access token that `codex login` already stored in `~/.codex/auth.json`, and uses it to call:
 
@@ -54,10 +54,22 @@ This adds a Startup shortcut (so it launches automatically on login) and starts 
 pwsh -NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File .\tray.ps1
 ```
 
+### Update
+
+Right-click the tray icon → Quit, `git pull`, then run `./install.ps1` again. Only one instance runs at a time, so an older one has to be closed first.
+
 ### Uninstall
 
 Right-click the tray icon → Quit, and delete the shortcut from:
 `shell:startup` (Win+R → paste → Enter) → `Claude Codex Usage Tray.lnk`
+
+## Tests
+
+```powershell
+pwsh -File tests/tray.tests.ps1
+```
+
+No Pester needed. CI runs them on Windows with PowerShell 7 and Windows PowerShell 5.1.
 
 ## Notes / disclaimer
 
