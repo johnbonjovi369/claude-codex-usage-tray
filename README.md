@@ -1,5 +1,9 @@
 # Claude Codex Usage Tray
 
+**Linux / KDE Plasma 6** — [Installation and usage (German)](linux/README.md). The Python version includes a Claude sign-in button and uses the Codex app server and Anthropic usage API.
+
+## Windows
+
 A lightweight Windows system tray widget that shows your **Claude Code** and **OpenAI Codex CLI** plan usage (session + weekly limits) in one combined icon, with a click-to-open popup showing progress bars and time-until-reset for each.
 
 Pure PowerShell + WinForms. No install framework, no telemetry, no dependencies beyond what Windows already ships with (PowerShell 7 / `pwsh`).
@@ -37,7 +41,7 @@ If your Codex token is expired, or you're not logged in, or the request fails, t
 ## Install
 
 ```powershell
-git clone https://github.com/<your-username>/claude-codex-usage-tray.git
+git clone https://github.com/johnbonjovi369/claude-codex-usage-tray.git
 cd claude-codex-usage-tray
 ./install.ps1
 ```
